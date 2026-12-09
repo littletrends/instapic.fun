@@ -70,7 +70,7 @@
       <h2>Secure payment</h2>
       <p id="selected-package-label" class="muted">No package selected yet.</p>
 
-      <div id="payment-status" class="muted payment-status"></div>
+      <div id="payment-status" class="muted payment-status" role="status" aria-live="polite"></div>
 
       <div class="wallet-stack">
         <div class="apple-pay-wrap">
@@ -87,7 +87,7 @@
 
       <div id="card-container" class="card-container"></div>
 
-      <button id="card-pay-button" type="button" class="btn">Pay now</button>
+      <button id="card-pay-button" type="button" class="btn" disabled>Pay now</button>
 
       <p class="muted payment-note">
         Apple Pay and Google Pay appear automatically on supported phones and browsers. Everyone can also pay by card.
@@ -130,9 +130,9 @@
 
   <script src="https://web.squarecdn.com/v1/square.js"></script>
   <script src="assets/main.js"></script>
-  <script src="site_core.js?v=20261020-lna"></script>
+  <script src="site_core.js?v=20261210-payment-guard-1"></script>
   <script src="branding.js"></script>
-  <script src="pay_runtime.js?v=20260725-googlepay"></script>
+  <script src="pay_runtime.js?v=20261210-payment-guard-1"></script>
 <script src="assets/page-back.js?v=last-screen-1"></script>
 <script defer src="site_analytics.js?v=20260805-mpc-exclusion"></script></body>
 </html>

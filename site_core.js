@@ -91,7 +91,11 @@
     const data = await readJson(res);
 
     if (!res.ok || data.ok === false) {
-      throw new Error(data.error || data.reason || `HTTP ${res.status}`);
+      const error = new Error(data.error || data.reason || `HTTP ${res.status}`);
+      error.paymentOutcomeUnknown = res.status >= 500 || !data.error ||
+        data.error === 'square_payment_not_completed' ||
+        (data.square?.errors || []).some(e => e.category === 'API_ERROR');
+      throw error;
     }
 
     const code = data.ticket_code || data.code || data.ticketCode;

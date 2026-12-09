@@ -6,6 +6,37 @@
   let googlePay = null;
   let selectedPackage = null;
   let walletRefreshSeq = 0;
+  let walletQueue = Promise.resolve();
+  let cardReady = false;
+  let walletsReady = false;
+  let paymentBusy = false;
+  let paymentFinished = false;
+  let initError = false;
+
+  function syncControls() {
+    const locked = paymentBusy || paymentFinished;
+    document.querySelectorAll('.package-card[data-package-id]').forEach(n => n.disabled = locked);
+    const cardBtn = qs('#card-pay-button');
+    if (cardBtn) {
+      cardBtn.disabled = locked || !cardReady || !selectedPackage;
+      cardBtn.textContent = paymentFinished ? 'Payment received' : paymentBusy ? 'Processing…' : 'Pay now';
+    }
+    const appleBtn = qs('#apple-pay-button');
+    if (appleBtn) appleBtn.disabled = locked || !walletsReady;
+    const mount = qs('#google-pay-button');
+    if (mount) {
+      mount.inert = locked || !walletsReady;
+      mount.setAttribute('aria-disabled', String(locked || !walletsReady));
+      mount.querySelectorAll('button').forEach(n => n.disabled = locked || !walletsReady);
+    }
+    qs('#payment-panel')?.setAttribute('aria-busy', String(paymentBusy));
+  }
+
+  async function disposeWallet(wallet) {
+    if (wallet && typeof wallet.destroy === 'function') {
+      try { await wallet.destroy(); } catch (err) { console.warn('Wallet cleanup failed', err); }
+    }
+  }
 
   function qs(sel) {
     return document.querySelector(sel);
@@ -28,22 +59,19 @@
     }
   }
 
-  function packageAmount() {
-    return (Number(selectedPackage?.amount_cents || 0) / 100).toFixed(2);
-  }
-
-  function buildPaymentRequest() {
+  function buildPaymentRequest(pkg) {
     return payments.paymentRequest({
       countryCode: "AU",
       currencyCode: "AUD",
       total: {
-        amount: packageAmount(),
+        amount: (Number(pkg.amount_cents) / 100).toFixed(2),
         label: "Instapic"
       }
     });
   }
 
-  function updateWalletChrome() {
+  function updateWalletChrome(keepStatus = false) {
+    if (paymentBusy || paymentFinished) return;
     const wrap = qs("#google-pay-wrap");
     const divider = qs("#payment-or-divider");
     const appleBtn = qs("#apple-pay-button");
@@ -53,6 +81,7 @@
     if (divider) {
       divider.hidden = !(appleVisible || googleVisible);
     }
+    if (keepStatus) return;
 
     const parts = [];
     if (appleVisible) parts.push("Apple Pay");
@@ -126,21 +155,6 @@
     return styleApplePayButton(btn);
   }
 
-  async function destroyGooglePay() {
-    const wrap = qs("#google-pay-wrap");
-    const mount = qs("#google-pay-button");
-    if (googlePay && typeof googlePay.destroy === "function") {
-      try {
-        await googlePay.destroy();
-      } catch (err) {
-        console.warn("Google Pay destroy failed", err);
-      }
-    }
-    googlePay = null;
-    if (mount) mount.innerHTML = "";
-    if (wrap) wrap.hidden = true;
-  }
-
   async function attachTicketIfGuestVerified(ticketCode) {
     try {
       const guest = window.InstapicGuestIdentity?.read?.() || {};
@@ -182,6 +196,8 @@
       throw new Error("Missing booth code from payment response");
     }
 
+    paymentFinished = true;
+    syncControls();
     if (ticketResult) ticketResult.hidden = false;
     if (ticketCode) ticketCode.textContent = code;
 
@@ -197,84 +213,80 @@
     const locationId = panel.dataset.squareLocationId;
 
     if (!window.Square || !appId || !locationId) {
-      setStatus("Square is not configured.");
-      return;
+      throw new Error('Payment form unavailable. Refresh this page to try again.');
     }
 
     payments = window.Square.payments(appId, locationId);
     card = await payments.card();
     await card.attach("#card-container");
+    cardReady = true;
   }
 
-  async function refreshApplePay() {
-    const btn = ensureApplePayButton();
-    if (!btn || !payments || !selectedPackage) return false;
-
-    btn.hidden = true;
-    btn.style.display = "none";
-    applePay = null;
-
-    try {
-      applePay = await payments.applePay(buildPaymentRequest());
-      btn.hidden = false;
-      // Official system button uses block; fallback pill uses flex for centering
-      btn.style.display = btn.classList.contains("apple-pay-button-fallback") ? "flex" : "block";
-      btn.style.visibility = "visible";
-      btn.style.opacity = "1";
-      return true;
-    } catch (err) {
-      applePay = null;
-      console.warn("Apple Pay availability error", err);
-      return false;
-    }
-  }
-
-  async function refreshGooglePay() {
-    const wrap = qs("#google-pay-wrap");
-    const mount = qs("#google-pay-button");
-    if (!wrap || !mount || !payments || !selectedPackage) return false;
-
-    await destroyGooglePay();
-
-    try {
-      // Official Google Pay logo button via Square Web Payments SDK
-      googlePay = await payments.googlePay(buildPaymentRequest());
-      await googlePay.attach("#google-pay-button", {
-        buttonColor: "white",
-        buttonType: "long",
-        buttonSizeMode: "fill"
-      });
-      wrap.hidden = false;
-      return true;
-    } catch (err) {
-      googlePay = null;
-      wrap.hidden = true;
-      if (mount) mount.innerHTML = "";
-      console.warn("Google Pay availability error", err);
-      return false;
-    }
-  }
-
-  async function refreshDigitalWallets() {
-    if (!payments || !selectedPackage) return;
+  function refreshDigitalWallets(keepStatus = false) {
     const seq = ++walletRefreshSeq;
-
-    setStatus("Checking wallet options…");
-    await refreshApplePay();
-    if (seq !== walletRefreshSeq) return;
-    await refreshGooglePay();
-    if (seq !== walletRefreshSeq) return;
-    updateWalletChrome();
+    const pkg = selectedPackage && { ...selectedPackage };
+    walletsReady = false;
+    const appleBtn = qs('#apple-pay-button');
+    if (appleBtn) { appleBtn.hidden = true; appleBtn.style.display = 'none'; }
+    if (qs('#google-pay-wrap')) qs('#google-pay-wrap').hidden = true;
+    if (qs('#payment-or-divider')) qs('#payment-or-divider').hidden = true;
+    syncControls();
+    if (!payments || !cardReady || !pkg) return;
+    if (!keepStatus && !paymentBusy && !paymentFinished) setStatus('Checking wallet options…');
+    // Only this queue owns wallet attachment/removal; stale work finishes cleanup first.
+    const current = () => seq === walletRefreshSeq && !paymentBusy && !paymentFinished;
+    walletQueue = walletQueue.then(async () => {
+      if (!current()) return;
+      const oldApple = applePay, oldGoogle = googlePay;
+      applePay = googlePay = null;
+      await disposeWallet(oldApple);
+      await disposeWallet(oldGoogle);
+      const mount = qs('#google-pay-button');
+      if (mount) mount.replaceChildren();
+      if (!current()) return;
+      let candidateApple = null, candidateGoogle = null;
+      try { candidateApple = await payments.applePay(buildPaymentRequest(pkg)); }
+      catch (err) { console.warn('Apple Pay unavailable', err); }
+      if (!current()) { await disposeWallet(candidateApple); return; }
+      try {
+        candidateGoogle = await payments.googlePay(buildPaymentRequest(pkg));
+        if (!current()) { await disposeWallet(candidateApple); await disposeWallet(candidateGoogle); return; }
+        await candidateGoogle.attach('#google-pay-button', {
+          buttonColor: 'white', buttonType: 'long', buttonSizeMode: 'fill'
+        });
+      } catch (err) {
+        await disposeWallet(candidateGoogle); candidateGoogle = null;
+        if (mount) mount.replaceChildren();
+        console.warn('Google Pay unavailable', err);
+      }
+      if (!current()) {
+        await disposeWallet(candidateApple); await disposeWallet(candidateGoogle);
+        if (mount) mount.replaceChildren();
+        return;
+      }
+      applePay = candidateApple; googlePay = candidateGoogle; walletsReady = true;
+      if (applePay && appleBtn) {
+        appleBtn.hidden = false;
+        appleBtn.style.display = appleBtn.classList.contains('apple-pay-button-fallback') ? 'flex' : 'block';
+      }
+      if (qs('#google-pay-wrap')) qs('#google-pay-wrap').hidden = !googlePay;
+      syncControls(); updateWalletChrome(keepStatus);
+    }).catch(err => {
+      console.warn('Wallet setup failed', err);
+      if (current()) { walletsReady = false; syncControls(); if (!keepStatus) setStatus('Pay securely by card below.'); }
+    });
   }
 
   function selectPackage(pkg) {
-    selectedPackage = pkg;
+    if (paymentBusy || paymentFinished) return;
+    selectedPackage = { ...pkg };
     const panel = qs("#payment-panel");
     const label = qs("#selected-package-label");
     if (panel) panel.hidden = false;
     if (label) {
       label.textContent = `${pkg.name} — $${(Number(pkg.amount_cents || 0) / 100).toFixed(2)}`;
     }
+    if (!cardReady) setStatus(initError ? 'Payment form could not load. Refresh this page to try again.' : 'Loading secure payment form…');
     refreshDigitalWallets();
 
     if (panel) {
@@ -284,103 +296,54 @@
     }
   }
 
-  async function payAndCreate(payload) {
-    const result = await core.payAndCreateTicket(payload);
-    if (!result || !result.ok) {
-      throw new Error(result?.error || "Payment bridge failed");
+  async function pay(method) {
+    if (paymentBusy || paymentFinished || !cardReady || !selectedPackage) return;
+    if (method !== 'card' && !walletsReady) return;
+    const source = method === 'card' ? card : method === 'apple' ? applePay : googlePay;
+    if (!source) return;
+    const pkg = { ...selectedPackage };
+    const label = method === 'card' ? 'Card' : method === 'apple' ? 'Apple Pay' : 'Google Pay';
+    paymentBusy = true;
+    syncControls();
+    setStatus('Processing ' + label + ' payment…');
+    let submitted = false;
+    try {
+      // Keep tokenization in the original click's user activation.
+      const tokenResult = await source.tokenize();
+      if (tokenResult.status !== 'OK') {
+        throw new Error(tokenResult.errors?.map(e => e.message).filter(Boolean).join('; ') ||
+          (tokenResult.status === 'Cancel' || tokenResult.status === 'CANCEL' ? 'Payment cancelled.' : 'Please check your payment details.'));
+      }
+      submitted = true;
+      const result = await core.payAndCreateTicket({
+        package_id: pkg.package_id, amount_cents: pkg.amount_cents,
+        source_id: tokenResult.token, verification_token: tokenResult.verificationToken || null
+      });
+      if (!result?.ok) throw new Error('Payment result unavailable');
+      await showTicketAndRedirect(result);
+    } catch (err) {
+      console.warn('Payment did not finish', err);
+      if (paymentFinished) {
+        setStatus('Payment received. Save the code shown below.');
+      } else if (submitted && err.paymentOutcomeUnknown !== false) {
+        setStatus('We could not confirm the payment result. Please ask staff before paying again.');
+        // Leave payment locked when a response may have been lost after charging.
+      } else {
+        paymentBusy = false;
+        setStatus(label + ' payment failed: ' + describeError(err));
+      }
+    } finally {
+      syncControls();
+      if (!paymentBusy && !paymentFinished && !walletsReady) refreshDigitalWallets(true);
     }
-    return result;
-  }
-
-  async function payWithCard() {
-    if (!card || !selectedPackage) {
-      setStatus("Choose a package first.");
-      return;
-    }
-
-    setStatus("Processing card payment...");
-
-    const tokenResult = await card.tokenize();
-
-    if (tokenResult.status !== "OK") {
-      const msg =
-        tokenResult.errors?.map(e => e.message).filter(Boolean).join("; ") ||
-        tokenResult.status ||
-        "Card tokenization failed";
-      throw new Error(msg);
-    }
-
-    const result = await payAndCreate({
-      package_id: selectedPackage.package_id,
-      amount_cents: selectedPackage.amount_cents,
-      source_id: tokenResult.token,
-      verification_token: tokenResult.verificationToken || null
-    });
-
-    await showTicketAndRedirect(result);
-  }
-
-  async function payByApplePay() {
-    if (!applePay || !selectedPackage) {
-      setStatus("Apple Pay is not ready.");
-      return;
-    }
-
-    setStatus("Processing Apple Pay...");
-
-    const tokenResult = await applePay.tokenize();
-
-    if (tokenResult.status !== "OK") {
-      const msg =
-        tokenResult.errors?.map(e => e.message).filter(Boolean).join("; ") ||
-        tokenResult.status ||
-        "Apple Pay tokenization failed";
-      throw new Error(msg);
-    }
-
-    const payResult = await payAndCreate({
-      package_id: selectedPackage.package_id,
-      amount_cents: selectedPackage.amount_cents,
-      source_id: tokenResult.token,
-      verification_token: tokenResult.verificationToken || null
-    });
-
-    await showTicketAndRedirect(payResult);
-  }
-
-  async function payByGooglePay() {
-    if (!googlePay || !selectedPackage) {
-      setStatus("Google Pay is not ready.");
-      return;
-    }
-
-    setStatus("Processing Google Pay...");
-
-    const tokenResult = await googlePay.tokenize();
-
-    if (tokenResult.status !== "OK") {
-      const msg =
-        tokenResult.errors?.map(e => e.message).filter(Boolean).join("; ") ||
-        tokenResult.status ||
-        "Google Pay tokenization failed";
-      throw new Error(msg);
-    }
-
-    const payResult = await payAndCreate({
-      package_id: selectedPackage.package_id,
-      amount_cents: selectedPackage.amount_cents,
-      source_id: tokenResult.token,
-      verification_token: tokenResult.verificationToken || null
-    });
-
-    await showTicketAndRedirect(payResult);
   }
 
   async function initPayPage() {
     const page = document.body?.dataset?.page || "";
     if (page !== "pay") return;
 
-    await initSquare();
+    ensureApplePayButton();
+    syncControls();
 
     const pkgButtons = Array.from(document.querySelectorAll(".package-card[data-package-id]"));
     pkgButtons.forEach((btn) => {
@@ -393,44 +356,22 @@
       });
     });
 
-    const cardBtn = qs("#card-pay-button");
-    if (cardBtn) {
-      cardBtn.addEventListener("click", async function () {
-        try {
-          await payWithCard();
-        } catch (err) {
-          console.error("Card payment error", err);
-          setStatus("Card payment failed: " + describeError(err));
-        }
-      });
-    }
-
-    const appleBtn = ensureApplePayButton();
-    if (appleBtn) {
-      appleBtn.addEventListener("click", async function () {
-        try {
-          await payByApplePay();
-        } catch (err) {
-          console.error("Apple Pay error", err);
-          setStatus("Apple Pay failed: " + describeError(err));
-        }
-      });
-    }
-
-    // Google Pay button is injected by Square into #google-pay-button;
-    // listen on the mount for clicks (capture so we get the logo button).
-    const googleMount = qs("#google-pay-button");
-    if (googleMount) {
-      googleMount.addEventListener("click", async function (ev) {
-        if (!googlePay) return;
-        ev.preventDefault();
-        try {
-          await payByGooglePay();
-        } catch (err) {
-          console.error("Google Pay error", err);
-          setStatus("Google Pay failed: " + describeError(err));
-        }
-      });
+    qs('#card-pay-button')?.addEventListener('click', () => pay('card'));
+    qs('#apple-pay-button')?.addEventListener('click', () => pay('apple'));
+    qs('#google-pay-button')?.addEventListener('click', ev => {
+      ev.preventDefault();
+      pay('google');
+    });
+    try {
+      await initSquare();
+      syncControls();
+      if (selectedPackage) refreshDigitalWallets();
+    } catch (err) {
+      initError = true;
+      cardReady = false;
+      syncControls();
+      setStatus('Payment form could not load. Refresh this page to try again.');
+      console.warn('Payment form unavailable', err);
     }
   }
 
