@@ -15,6 +15,47 @@
   let eventCode = "";
   let pin = "";
   let countdownTimer = null;
+  let generation = 0;
+  let messages = [];
+  let selected = new Set();
+  const toolbar = document.createElement("div");
+  toolbar.className = "event-guestbook-selection";
+  toolbar.style.cssText = "display:flex;gap:.6rem;flex-wrap:wrap;align-items:center;justify-content:center;margin:.75rem 0";
+  toolbar.hidden = true;
+  list?.before(toolbar);
+  function button(text, action) {
+    const node = document.createElement("button");
+    node.type = "button"; node.className = "btn btn-ghost"; node.textContent = text;
+    node.addEventListener("click", action); return node;
+  }
+  const selectAll = button("Select all", () => { selected = new Set(messages.map(m=>m.id)); syncSelection(); });
+  const clear = button("Clear selection", () => { selected.clear(); syncSelection(); });
+  const downloadSelected = button("Download selected (ZIP)", () => download("selected", [...selected]));
+  const downloadAll = button("Download all (ZIP)", () => download("all"));
+  const selectedCount = document.createElement("span"); selectedCount.setAttribute("aria-live", "polite");
+  toolbar.append(selectAll, clear, downloadSelected, downloadAll, selectedCount);
+  function syncSelection() {
+    toolbar.style.display = toolbar.hidden ? "none" : "flex";
+    clear.disabled = downloadSelected.disabled = selected.size === 0;
+    selectAll.disabled = downloadAll.disabled = messages.length === 0;
+    selectedCount.textContent = `${selected.size} of ${messages.length} selected`;
+    list?.querySelectorAll('input[type="checkbox"]').forEach(box => { box.checked = selected.has(box.value); });
+  }
+  function download(mode, ids = []) {
+    if (!eventCode || toolbar.hidden) return;
+    const form = document.createElement("form");
+    form.method = "POST"; form.target = "_blank"; form.rel = "noopener"; form.hidden = true;
+    form.action = mediaUrl(`/api/event-guestbook/${encodeURIComponent(eventCode)}/download`);
+    for (const [name,value] of Object.entries({pin, mode, ids:JSON.stringify(ids)})) {
+      const input = document.createElement("input"); input.name = name; input.value = value; form.append(input);
+    }
+    document.body.append(form); form.submit(); form.remove();
+    if (status) status.textContent = "Download requested. Large selections may take a moment; check your browser’s downloads.";
+  }
+  function clearMedia() {
+    list?.querySelectorAll("video").forEach(video=>video.pause());
+    list?.replaceChildren(); messages = []; selected.clear(); toolbar.hidden = true; syncSelection();
+  }
 
   async function readJson(response) {
     const data = await response.json().catch(() => ({}));
@@ -92,9 +133,13 @@
     }
 
     if (!list) return;
-    list.replaceChildren();
+    clearMedia();
     stopCountdown();
 
+    if (locked && data.unlock_mode === "admin_hold") {
+      if (summary) summary.textContent = `${count} guest messages waiting. Instapic will release these for you.`;
+      return;
+    }
     if (locked) {
       if (count > 0) {
         const p = document.createElement("p");
@@ -130,13 +175,20 @@
       return;
     }
 
-    const messages = data.messages || [];
+    messages = data.messages || [];
     if (!messages.length) return;
+    toolbar.hidden = false; syncSelection();
 
-    messages.forEach((m) => {
+    messages.forEach((m, index) => {
       const card = document.createElement("div");
       card.style.cssText =
         "padding:.75rem;border-radius:14px;background:rgba(0,0,0,.22);border:1px solid rgba(255,255,255,.1)";
+      const label = document.createElement("label");
+      label.style.cssText = "display:flex;gap:.5rem;align-items:center;min-height:44px;cursor:pointer";
+      const check = document.createElement("input"); check.type = "checkbox"; check.value = m.id;
+      check.style.cssText = "width:22px;height:22px;flex:none";
+      check.addEventListener("change", () => { check.checked ? selected.add(m.id) : selected.delete(m.id); syncSelection(); });
+      label.append(check, document.createTextNode(`Video ${index + 1}`)); card.append(label);
       const meta = document.createElement("div");
       meta.className = "muted";
       meta.style.fontSize = "0.85rem";
@@ -153,11 +205,18 @@
         const video = document.createElement("video");
         video.controls = true;
         video.playsInline = true;
-        video.preload = "metadata";
-        video.src = mediaUrl(m.url);
+        video.preload = "none";
+        const player = document.createElement("details");
+        const heading = document.createElement("summary"); heading.textContent = "Watch video";
+        heading.style.cssText = "padding:.75rem 0;cursor:pointer;font-weight:700";
+        player.append(heading, video);
+        player.addEventListener("toggle", () => {
+          if (player.open && !video.getAttribute("src")) video.src = mediaUrl(m.url);
+          if (!player.open) video.pause();
+        });
         video.style.cssText =
           "width:100%;max-height:360px;border-radius:12px;background:#000";
-        card.appendChild(video);
+        card.append(player, button("Download this video", () => download("single", [m.id])));
       }
       list.appendChild(card);
     });
@@ -165,20 +224,26 @@
 
   async function refresh() {
     if (!eventCode || !core) return;
+    const mine = ++generation;
+    clearMedia(); stopCountdown();
     try {
-      if (status) status.textContent = "";
+      if (status) status.textContent = "Loading guest videos…";
       const res = await fetch(
         `${core.API_BASE}/api/event-guestbook/${encodeURIComponent(eventCode)}?pin=${encodeURIComponent(pin)}`,
         { cache: "no-store" }
       );
       const data = await readJson(res);
+      if (mine !== generation) return;
       render(data);
+      if (status) status.textContent = "";
     } catch (err) {
+      if (mine !== generation) return;
       if (status) status.textContent = "Guest messages unavailable right now.";
     }
   }
 
   document.addEventListener("instapic:event-portal-loaded", (event) => {
+    ++generation; clearMedia(); stopCountdown();
     eventCode = event.detail?.event?.event_code || "";
     pin = event.detail?.pin || "";
     const gb = event.detail?.guestbook || event.detail?.portal?.guestbook;
@@ -186,6 +251,9 @@
     refresh();
   });
 
+  ["btn-lock", "btn-exit"].forEach(id => document.getElementById(id)?.addEventListener("click", () => {
+    ++generation; eventCode = ""; pin = ""; clearMedia(); stopCountdown(); if (panel) panel.hidden = true;
+  }));
   refreshBtn?.addEventListener("click", refresh);
   // Unlock button intentionally not wired for hosts
 })();
