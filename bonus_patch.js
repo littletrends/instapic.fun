@@ -881,13 +881,6 @@
     const playRequest = ui.playRequest;
 
     let video = ui.frame.querySelector("video.motion-source-preview");
-    if (!video && ui.preloadVideo) {
-      video = ui.preloadVideo;
-      video.style.width = "100%";
-      video.style.height = "100%";
-      video.style.objectFit = "cover";
-      ui.frame.replaceChildren(video);
-    }
     if (!video) {
       video = document.createElement("video");
       video.className = "motion-source-preview";
@@ -895,7 +888,7 @@
       video.muted = true;
       video.playsInline = true;
       video.setAttribute("playsinline", "");
-      video.preload = "auto";
+      video.preload = "metadata";
       video.controls = false;
       video.style.width = "100%";
       video.style.height = "100%";
