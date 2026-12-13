@@ -423,25 +423,205 @@
     refreshHostLockContext();
   }
 
-  async function previewFreeze(index) {
-    if (guestEditsLocked) {
-      notifyLocked();
-      return;
+  // ===== Smooth freeze arrows (staged 13/12/2026) =====
+  // Each arrow tap shows the chosen moment straight away by seeking the session
+  // video inside the phone (no server round trip, nothing blanks). If the phone
+  // cannot decode/seek that video, it falls back to the old server frame grab,
+  // but the new picture is only swapped in once it has fully loaded.
+  const freezeSmooth = {
+    video: null,
+    state: "idle", // idle | loading | ready | failed
+    waiters: [],
+    duration: 0,
+    canvases: [null, null, null, null],
+    tokens: [0, 0, 0, 0],
+    timers: [0, 0, 0, 0],
+    busy: false,
+    pending: null,
+    canvasToken: [0, 0, 0, 0],
+    done: [false, false, false, false]
+  };
+  const FREEZE_PREVIEW_DEBOUNCE_MS = 60;
+  const FREEZE_VIDEO_READY_TIMEOUT_MS = 9000;
+  const FREEZE_SEEK_TIMEOUT_MS = 3000;
+
+  function freezeBaseTimes(duration) {
+    // Same positions the Mother uses in _freeze_base_times().
+    const full = Math.max(0.1, Number(duration) || 0);
+    if (full <= 4.0) return [0.1, 0.2, 0.3, 0.4];
+    const start = full * 0.20;
+    const span = Math.max(0.1, full * 0.80 - start);
+    return [0.00, 0.33, 0.66, 1.00].map(f => Math.round((start + span * f) * 1000) / 1000);
+  }
+
+  function freezeCardParts(index) {
+    const card = qsa("#stills-grid .card")[index];
+    if (!card) return null;
+    const img = qs("img", card);
+    if (!img) return null;
+    return { card, img };
+  }
+
+  function ensureFreezeVideo() {
+    const F = freezeSmooth;
+    if (F.state === "ready") return Promise.resolve(true);
+    if (F.state === "failed") return Promise.resolve(false);
+    if (F.state === "loading") return new Promise(res => F.waiters.push(res));
+    const core = window.InstapicCore;
+    const code = core?.getCodeFromUrl?.();
+    if (!code || !core?.API_BASE) return Promise.resolve(false);
+    F.state = "loading";
+    return new Promise(resolve => {
+      let settled = false;
+      const finish = (ok) => {
+        if (settled) return;
+        settled = true;
+        F.state = ok ? "ready" : "failed";
+        resolve(ok);
+        const w = F.waiters.splice(0);
+        w.forEach(fn => fn(ok));
+      };
+      const video = document.createElement("video");
+      video.className = "freeze-source-video";
+      video.muted = true;
+      video.defaultMuted = true;
+      video.playsInline = true;
+      video.setAttribute("playsinline", "");
+      video.setAttribute("muted", "");
+      video.preload = "auto";
+      video.setAttribute("aria-hidden", "true");
+      video.tabIndex = -1;
+      video.style.cssText = "position:fixed;left:-10px;top:0;width:2px;height:2px;opacity:0.01;pointer-events:none;z-index:-1;";
+      F.video = video;
+      const checkReady = () => {
+        if (video.readyState >= 1 && video.videoWidth > 0 && Number.isFinite(video.duration) && video.duration > 0) {
+          F.duration = video.duration;
+          finish(true);
+        }
+      };
+      video.addEventListener("loadedmetadata", checkReady);
+      video.addEventListener("loadeddata", checkReady);
+      video.addEventListener("canplay", checkReady);
+      video.addEventListener("error", () => finish(false));
+      window.setTimeout(() => { checkReady(); if (!settled) finish(false); }, FREEZE_VIDEO_READY_TIMEOUT_MS);
+      video.src = core.API_BASE + "/api/motion-preview-video/" + encodeURIComponent(code);
+      document.body.appendChild(video);
+      try { video.load(); } catch (_) {}
+    });
+  }
+
+  function seekFreezeVideo(video, time) {
+    return new Promise(resolve => {
+      let done = false;
+      const finish = (ok) => {
+        if (done) return;
+        done = true;
+        video.removeEventListener("seeked", onSeeked);
+        resolve(ok);
+      };
+      const onSeeked = () => finish(video.videoWidth > 0);
+      video.addEventListener("seeked", onSeeked);
+      window.setTimeout(() => finish(false), FREEZE_SEEK_TIMEOUT_MS);
+      try {
+        if (Math.abs(video.currentTime - time) < 0.005 && video.readyState >= 2) {
+          finish(true);
+          return;
+        }
+        video.currentTime = time;
+      } catch (_) {
+        finish(false);
+      }
+    });
+  }
+
+  function showFreezeCanvasFrame(index, video) {
+    const parts = freezeCardParts(index);
+    if (!parts) return false;
+    const img = parts.img;
+    const frame = img.parentNode;
+    if (!frame) return false;
+    let canvas = freezeSmooth.canvases[index];
+    if (!canvas || !canvas.isConnected) {
+      canvas = document.createElement("canvas");
+      canvas.className = "freeze-live-preview";
+      canvas.setAttribute("aria-hidden", "true");
+      canvas.style.position = "absolute";
+      canvas.style.pointerEvents = "none";
+      canvas.style.transform = "none";
+      freezeSmooth.canvases[index] = canvas;
     }
+    const vw = video.videoWidth, vh = video.videoHeight;
+    if (!vw || !vh) return false;
+    if (canvas.width !== vw || canvas.height !== vh) {
+      canvas.width = vw;
+      canvas.height = vh;
+    }
+    try {
+      canvas.getContext("2d").drawImage(video, 0, 0, vw, vh);
+    } catch (_) {
+      return false;
+    }
+    if (getComputedStyle(frame).position === "static") frame.style.position = "relative";
+    // Lay the canvas exactly over the picture that is showing now.
+    const fr = frame.getBoundingClientRect();
+    const ir = img.getBoundingClientRect();
+    canvas.style.left = (ir.left - fr.left) + "px";
+    canvas.style.top = (ir.top - fr.top) + "px";
+    canvas.style.width = ir.width + "px";
+    canvas.style.height = ir.height + "px";
+    if (canvas.parentNode !== frame) frame.appendChild(canvas);
+    canvas.style.display = "block";
+    return true;
+  }
+
+  function showFreezeCanvasImage(index, image) {
+    const parts = freezeCardParts(index);
+    if (!parts) return false;
+    const img = parts.img;
+    const frame = img.parentNode;
+    if (!frame) return false;
+    let canvas = freezeSmooth.canvases[index];
+    if (!canvas || !canvas.isConnected) {
+      canvas = document.createElement("canvas");
+      canvas.className = "freeze-live-preview";
+      canvas.setAttribute("aria-hidden", "true");
+      canvas.style.position = "absolute";
+      canvas.style.pointerEvents = "none";
+      canvas.style.transform = "none";
+      freezeSmooth.canvases[index] = canvas;
+    }
+    const w = image.naturalWidth, h = image.naturalHeight;
+    if (!w || !h) return false;
+    if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+    try { canvas.getContext("2d").drawImage(image, 0, 0, w, h); } catch (_) { return false; }
+    if (getComputedStyle(frame).position === "static") frame.style.position = "relative";
+    const fr = frame.getBoundingClientRect();
+    const ir = img.getBoundingClientRect();
+    canvas.style.left = (ir.left - fr.left) + "px";
+    canvas.style.top = (ir.top - fr.top) + "px";
+    canvas.style.width = ir.width + "px";
+    canvas.style.height = ir.height + "px";
+    if (canvas.parentNode !== frame) frame.appendChild(canvas);
+    canvas.style.display = "block";
+    return true;
+  }
+
+  function hideFreezeCanvas(index) {
+    const canvas = freezeSmooth.canvases[index];
+    if (canvas) canvas.style.display = "none";
+  }
+
+  async function serverFreezePreviewNoBlank(index, token) {
+    // Old server frame grab, but the current picture stays until the new one is fully loaded.
     const core = window.InstapicCore;
     const code = core?.getCodeFromUrl?.();
     if (!code || !core?.API_BASE) return;
-
-    const card = qsa("#stills-grid .card")[index];
-    if (!card) return;
-    const img = qs("img", card);
-    if (!img) return;
-
+    const parts = freezeCardParts(index);
+    if (!parts) return;
     const offset = freezeOffsets[index] || 0;
-
     try {
       const res = await fetch(
-        `${core.API_BASE}/api/preview-freeze/${encodeURIComponent(code)}?index=${index + 1}&offset=${encodeURIComponent(offset)}`
+        core.API_BASE + "/api/preview-freeze/" + encodeURIComponent(code) + "?index=" + (index + 1) + "&offset=" + encodeURIComponent(offset)
       );
       let data = {};
       try { data = await res.json(); } catch (_) {}
@@ -450,16 +630,94 @@
           guestEditsLocked = true;
           applyEditLockUi();
           notifyLocked();
-          return;
         }
-        throw new Error(data.error || `HTTP ${res.status}`);
+        return;
       }
-      // Keep orientation as returned — never CSS flip/rotate portrait freezes
-      img.style.transform = "none";
-      img.src = cacheBust(`${core.API_BASE}${data.url}`);
+      if (token !== freezeSmooth.tokens[index]) return; // a newer tap happened
+      const url = cacheBust(core.API_BASE + data.url);
+      const pre = new Image();
+      pre.src = url;
+      try {
+        if (pre.decode) await pre.decode();
+        else await new Promise((ok, bad) => { pre.onload = ok; pre.onerror = bad; });
+      } catch (_) {
+        return; // keep showing what is there
+      }
+      if (token !== freezeSmooth.tokens[index]) return;
+      if (freezeSmooth.done[index]) return; // video frame for this tap is already showing
+      if (showFreezeCanvasImage(index, pre)) {
+        freezeSmooth.done[index] = true;
+        return;
+      }
+      parts.img.style.transform = "none";
+      parts.img.src = url;
     } catch (err) {
       console.error("preview freeze failed", index + 1, err);
     }
+  }
+
+  async function videoFreezePreview(index, token) {
+    const ok = await ensureFreezeVideo();
+    if (!ok || token !== freezeSmooth.tokens[index] || freezeSmooth.done[index]) return false;
+    const video = freezeSmooth.video;
+    const dur = freezeSmooth.duration || video.duration;
+    const base = freezeBaseTimes(dur);
+    const offset = freezeOffsets[index] || 0;
+    const t = Math.max(0, Math.min(base[index] + offset, Math.max(0, dur - 0.05)));
+    const seeked = await seekFreezeVideo(video, t);
+    if (token !== freezeSmooth.tokens[index] || freezeSmooth.done[index]) return false;
+    if (seeked && showFreezeCanvasFrame(index, video)) {
+      freezeSmooth.done[index] = true;
+      return true;
+    }
+    if (!seeked) freezeSmooth.state = "failed";
+    return false;
+  }
+
+  async function runFreezeJob(job) {
+    const { index, token } = job;
+    if (token !== freezeSmooth.tokens[index]) return;
+    freezeSmooth.done[index] = false;
+    // Race: the phone's own video seek and the server frame grab start together.
+    // Whichever is ready first is drawn on top; the old picture stays until then.
+    const videoTry = videoFreezePreview(index, token).catch(() => false);
+    const serverTry = serverFreezePreviewNoBlank(index, token).catch(() => {});
+    const videoOk = await videoTry;
+    if (!videoOk) await serverTry;
+  }
+
+  function pumpFreezeJobs() {
+    const F = freezeSmooth;
+    if (F.busy || !F.pending) return;
+    const job = F.pending;
+    F.pending = null;
+    F.busy = true;
+    runFreezeJob(job).catch(() => {}).then(() => {
+      F.busy = false;
+      pumpFreezeJobs();
+    });
+  }
+
+  async function previewFreeze(index) {
+    if (guestEditsLocked) {
+      notifyLocked();
+      return;
+    }
+    const parts = freezeCardParts(index);
+    if (!parts) return;
+    const F = freezeSmooth;
+    const token = ++F.tokens[index];
+    // Rapid taps: wait a moment and only fetch/seek the last chosen time.
+    window.clearTimeout(F.timers[index]);
+    F.timers[index] = window.setTimeout(() => {
+      F.pending = { index, token };
+      pumpFreezeJobs();
+    }, FREEZE_PREVIEW_DEBOUNCE_MS);
+  }
+
+  function warmFreezeVideo() {
+    // Start loading the session video once the arrows exist, so the first tap is instant.
+    try { ensureFreezeVideo(); } catch (_) {}
   }
 
   function addFreezeAdjustControls() {
@@ -532,6 +790,7 @@
     });
 
     updateFreezeOffsetLabels();
+    warmFreezeVideo();
   }
 
   async function loadMotionPreviewInfo(type, ui) {
@@ -637,7 +896,11 @@
       ui.frame.replaceChildren(video);
       video.load();
     }
-    setMotionLoading(ui, true);
+    // Only cover the picture while the session video is loading for the first time.
+    // Later arrow taps keep the current frame showing until the new one is ready.
+    const motionAlreadyShown = video.readyState >= 2 && video.videoWidth > 0;
+    if (!motionAlreadyShown) setMotionLoading(ui, true);
+    else setMotionLoading(ui, false);
 
     const start = Math.max(0, selected);
     const showSelectedFrame = () => {
@@ -653,6 +916,7 @@
     };
     if (video.readyState >= 1) showSelectedFrame();
     else video.addEventListener("loadedmetadata", showSelectedFrame, { once: true });
+    video.addEventListener("error", () => setMotionLoading(ui, false), { once: true });
   }
 
   function playMotionExcerpt(type, ui) {
