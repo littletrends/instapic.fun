@@ -826,6 +826,23 @@
       ui.videoUrl = `${core.API_BASE}${data.url}`;
       if (type === "gif") gifStart = Math.max(0, sliderSelected - 2.75);
       if (type === "boomerang") boomerangStart = Math.max(0, sliderSelected - 2.0);
+      // Fetch the whole session video in the background now, so arrow taps
+      // later just jump frames locally (same as the freeze-frame arrows).
+      try {
+        if (!ui.preloadVideo) {
+          const pv = document.createElement("video");
+          pv.className = "motion-source-preview";
+          pv.muted = true;
+          pv.playsInline = true;
+          pv.setAttribute("playsinline", "");
+          pv.setAttribute("muted", "");
+          pv.preload = "auto";
+          pv.controls = false;
+          pv.src = ui.videoUrl;
+          ui.preloadVideo = pv;
+          try { pv.load(); } catch (_) {}
+        }
+      } catch (_) {}
     } catch (err) {
       console.error("motion preview info failed", type, err);
       ui.readout.textContent = "Preview failed";
@@ -881,6 +898,13 @@
     const playRequest = ui.playRequest;
 
     let video = ui.frame.querySelector("video.motion-source-preview");
+    if (!video && ui.preloadVideo) {
+      video = ui.preloadVideo;
+      video.style.width = "100%";
+      video.style.height = "100%";
+      video.style.objectFit = "cover";
+      ui.frame.replaceChildren(video);
+    }
     if (!video) {
       video = document.createElement("video");
       video.className = "motion-source-preview";
@@ -888,7 +912,7 @@
       video.muted = true;
       video.playsInline = true;
       video.setAttribute("playsinline", "");
-      video.preload = "metadata";
+      video.preload = "auto";
       video.controls = false;
       video.style.width = "100%";
       video.style.height = "100%";
