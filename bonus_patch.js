@@ -437,7 +437,7 @@
     tokens: [0, 0, 0, 0],
     timers: [0, 0, 0, 0],
     busy: false,
-    pending: null,
+    pending: new Map(),
     canvasToken: [0, 0, 0, 0],
     done: [false, false, false, false]
   };
@@ -513,17 +513,19 @@
   function seekFreezeVideo(video, time) {
     return new Promise(resolve => {
       let done = false;
+      let timer;
       const finish = (ok) => {
         if (done) return;
         done = true;
+        window.clearTimeout(timer);
         video.removeEventListener("seeked", onSeeked);
         resolve(ok);
       };
-      const onSeeked = () => finish(video.videoWidth > 0);
+      const onSeeked = () => finish(!video.seeking && video.readyState >= 2 && video.videoWidth > 0);
       video.addEventListener("seeked", onSeeked);
-      window.setTimeout(() => finish(false), FREEZE_SEEK_TIMEOUT_MS);
+      timer = window.setTimeout(() => finish(false), FREEZE_SEEK_TIMEOUT_MS);
       try {
-        if (Math.abs(video.currentTime - time) < 0.005 && video.readyState >= 2) {
+        if (!video.seeking && Math.abs(video.currentTime - time) < 0.005 && video.readyState >= 2) {
           finish(true);
           return;
         }
@@ -563,12 +565,7 @@
     }
     if (getComputedStyle(frame).position === "static") frame.style.position = "relative";
     // Lay the canvas exactly over the picture that is showing now.
-    const fr = frame.getBoundingClientRect();
-    const ir = img.getBoundingClientRect();
-    canvas.style.left = (ir.left - fr.left) + "px";
-    canvas.style.top = (ir.top - fr.top) + "px";
-    canvas.style.width = ir.width + "px";
-    canvas.style.height = ir.height + "px";
+    positionFreezeCanvas(canvas, img, frame);
     if (canvas.parentNode !== frame) frame.appendChild(canvas);
     canvas.style.display = "block";
     return true;
@@ -595,15 +592,25 @@
     if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
     try { canvas.getContext("2d").drawImage(image, 0, 0, w, h); } catch (_) { return false; }
     if (getComputedStyle(frame).position === "static") frame.style.position = "relative";
-    const fr = frame.getBoundingClientRect();
-    const ir = img.getBoundingClientRect();
-    canvas.style.left = (ir.left - fr.left) + "px";
-    canvas.style.top = (ir.top - fr.top) + "px";
-    canvas.style.width = ir.width + "px";
-    canvas.style.height = ir.height + "px";
+    positionFreezeCanvas(canvas, img, frame);
     if (canvas.parentNode !== frame) frame.appendChild(canvas);
     canvas.style.display = "block";
     return true;
+  }
+
+  function positionFreezeCanvas(canvas, img, frame) {
+    const fr = frame.getBoundingClientRect(), ir = img.getBoundingClientRect();
+    const style = getComputedStyle(img);
+    const n = name => parseFloat(style[name]) || 0;
+    const left = n("paddingLeft") + n("borderLeftWidth");
+    const right = n("paddingRight") + n("borderRightWidth");
+    const top = n("paddingTop") + n("borderTopWidth");
+    const bottom = n("paddingBottom") + n("borderBottomWidth");
+    canvas.style.left = (ir.left - fr.left - frame.clientLeft + left) + "px";
+    canvas.style.top = (ir.top - fr.top - frame.clientTop + top) + "px";
+    canvas.style.width = Math.max(0, ir.width - left - right) + "px";
+    canvas.style.height = Math.max(0, ir.height - top - bottom) + "px";
+    canvas.style.borderRadius = Math.max(0, n("borderTopLeftRadius") - Math.max(left, top)) + "px";
   }
 
   function hideFreezeCanvas(index) {
@@ -688,9 +695,9 @@
 
   function pumpFreezeJobs() {
     const F = freezeSmooth;
-    if (F.busy || !F.pending) return;
-    const job = F.pending;
-    F.pending = null;
+    if (F.busy || !F.pending.size) return;
+    const [index, job] = F.pending.entries().next().value;
+    F.pending.delete(index);
     F.busy = true;
     runFreezeJob(job).catch(() => {}).then(() => {
       F.busy = false;
@@ -710,7 +717,7 @@
     // Rapid taps: wait a moment and only fetch/seek the last chosen time.
     window.clearTimeout(F.timers[index]);
     F.timers[index] = window.setTimeout(() => {
-      F.pending = { index, token };
+      F.pending.set(index, { index, token });
       pumpFreezeJobs();
     }, FREEZE_PREVIEW_DEBOUNCE_MS);
   }
@@ -837,135 +844,177 @@
       const banner = document.createElement("div");
       banner.className = "motion-loading-banner";
       banner.textContent = "Loading your chosen moment…";
-      banner.style.position = "absolute";
-      banner.style.inset = "0";
-      banner.style.display = "none";
-      banner.style.alignItems = "center";
-      banner.style.justifyContent = "center";
-      banner.style.padding = "18px";
-      banner.style.textAlign = "center";
-      banner.style.fontWeight = "800";
-      banner.style.color = "white";
-      banner.style.background = "rgba(35, 20, 30, 0.62)";
-      banner.style.backdropFilter = "blur(2px)";
-      banner.style.zIndex = "4";
-      banner.style.pointerEvents = "none";
+      banner.style.cssText = "position:absolute;left:12px;right:12px;bottom:12px;display:none;padding:8px;text-align:center;color:white;background:rgba(35,20,30,.75);border-radius:8px;z-index:4;pointer-events:none;";
       ui.frame.appendChild(banner);
       ui.loadingEl = banner;
     }
-    ui.loadingEl.style.display = visible ? "flex" : "none";
+    ui.loadingEl.style.display = visible ? "block" : "none";
   }
 
-  function playMotionPreview(type, ui) {
-    if (guestEditsLocked) {
-      notifyLocked();
-      return;
+  function motionRequestCurrent(ui, video, request) {
+    return request === ui.playRequest && video.isConnected && ui.frame.contains(video);
+  }
+
+  function waitMotionMedia(video, ready) {
+    if (ready()) return Promise.resolve(true);
+    if (video.error) return Promise.resolve(false);
+    return new Promise(resolve => {
+      const events = ["loadedmetadata", "loadeddata", "canplay", "seeked"];
+      let timer;
+      const finish = ok => {
+        clearTimeout(timer);
+        events.forEach(event => video.removeEventListener(event, check));
+        video.removeEventListener("error", failed);
+        resolve(ok);
+      };
+      const check = () => { if (ready()) finish(true); };
+      const failed = () => finish(false);
+      events.forEach(event => video.addEventListener(event, check));
+      video.addEventListener("error", failed);
+      timer = setTimeout(failed, 12000);
+      check();
+    });
+  }
+
+  function holdMotionPicture(ui, video) {
+    if (video.hidden || video.seeking || video.readyState < 2 || !video.videoWidth) return;
+    let cover = ui.holdCanvas;
+    if (cover?.isConnected && cover.style.display === "block") return;
+    if (!cover || !cover.isConnected) {
+      cover = document.createElement("canvas");
+      cover.className = "motion-held-frame";
+      cover.setAttribute("aria-hidden", "true");
+      cover.style.cssText = "position:absolute;object-fit:contain;pointer-events:none;z-index:2;";
+      ui.frame.appendChild(cover);
+      ui.holdCanvas = cover;
     }
+    cover.width = video.videoWidth;
+    cover.height = video.videoHeight;
+    const fr = ui.frame.getBoundingClientRect(), vr = video.getBoundingClientRect();
+    cover.style.left = (vr.left - fr.left - ui.frame.clientLeft) + "px";
+    cover.style.top = (vr.top - fr.top - ui.frame.clientTop) + "px";
+    cover.style.width = vr.width + "px";
+    cover.style.height = vr.height + "px";
+    try {
+      cover.getContext("2d").drawImage(video, 0, 0);
+      cover.style.display = "block";
+    } catch (_) { cover.style.display = "none"; }
+  }
+
+  async function seekMotionFrame(ui, video, time, request) {
+    const loaded = await waitMotionMedia(video, () => video.readyState >= 1 && video.videoWidth > 0);
+    if (!loaded || !motionRequestCurrent(ui, video, request)) return false;
+    const target = Math.max(0, Math.min(time, Math.max(0, video.duration - 0.05)));
+    if (video.seeking || Math.abs(video.currentTime - target) > 0.005) {
+      try { video.currentTime = target; } catch (_) { return false; }
+    }
+    // Setting currentTime requests a seek; it does not mean that frame is decoded.
+    const ready = await waitMotionMedia(video, () => !video.seeking && video.readyState >= 2 && Math.abs(video.currentTime - target) < 0.08);
+    return ready && motionRequestCurrent(ui, video, request);
+  }
+
+  function revealMotionFrame(ui, video) {
+    // The generated clip stays visible until the source has a decoded frame.
+    Array.from(ui.frame.children).forEach(child => {
+      if (child !== video && child !== ui.holdCanvas && child !== ui.loadingEl) {
+        if (child.tagName === "VIDEO") child.pause();
+        child.remove();
+      }
+    });
+    video.hidden = false;
+    video.style.removeProperty("display");
+    if (ui.holdCanvas) ui.holdCanvas.style.display = "none";
+    setMotionLoading(ui, false);
+  }
+
+  function clearMotionPlayback(ui, video) {
+    clearTimeout(ui.previewTimer);
+    clearTimeout(ui.stopTimer);
+    clearInterval(ui.stopWatcher);
+    if (video) {
+      video.dataset.motionPlaying = "0";
+      delete video.dataset.auPaused;
+      video.pause();
+    }
+  }
+
+  async function playMotionPreview(type, ui) {
+    if (guestEditsLocked) { notifyLocked(); return; }
     if (!ui.videoUrl) return;
-
     const selected = Number(ui.slider.value);
-    if (type === "gif") {
-      gifStart = Math.max(
-        0, Math.min(selected - 2.75, Math.max(0, Number(ui.duration || 0) - 5.5))
-      );
-    }
-    if (type === "boomerang") {
-      boomerangStart = Math.max(
-        0, Math.min(selected - 2.0, Math.max(0, Number(ui.duration || 0) - 4.0))
-      );
-    }
-
-    window.clearTimeout(ui.stopTimer);
-    window.clearInterval(ui.stopWatcher);
-    ui.playRequest += 1;
-    const playRequest = ui.playRequest;
+    const length = type === "gif" ? 5.5 : 4;
+    const start = Math.max(0, Math.min(selected - length / 2, Math.max(0, ui.duration - length)));
+    if (type === "gif") gifStart = start;
+    else boomerangStart = start;
 
     let video = ui.frame.querySelector("video.motion-source-preview");
+    clearMotionPlayback(ui, video);
+    const request = ++ui.playRequest;
     if (!video) {
       video = document.createElement("video");
       video.className = "motion-source-preview";
-      video.src = ui.videoUrl;
       video.muted = true;
+      video.defaultMuted = true;
       video.playsInline = true;
       video.setAttribute("playsinline", "");
-      video.preload = "metadata";
+      video.preload = "auto";
       video.controls = false;
-      video.style.width = "100%";
-      video.style.height = "100%";
-      video.style.objectFit = "cover";
-      ui.frame.replaceChildren(video);
+      video.hidden = true;
+      // Existing media CSS sets display:block, so explicitly hide only this new source.
+      video.style.display = "none";
+      video.src = ui.videoUrl;
+      ui.frame.appendChild(video);
+      video.load();
+    } else if (video.error) {
       video.load();
     }
-    // Only cover the picture while the session video is loading for the first time.
-    // Later arrow taps keep the current frame showing until the new one is ready.
-    const motionAlreadyShown = video.readyState >= 2 && video.videoWidth > 0;
-    if (!motionAlreadyShown) setMotionLoading(ui, true);
-    else setMotionLoading(ui, false);
-
-    const start = Math.max(0, selected);
-    const showSelectedFrame = () => {
-      if (playRequest !== ui.playRequest) return;
-      video.pause();
-      try { video.currentTime = start; } catch (_) {}
-      const holdFrame = () => {
-        if (playRequest !== ui.playRequest) return;
-        video.pause();
-      };
-      if (Math.abs(video.currentTime - start) < 0.08) holdFrame();
-      else video.addEventListener("seeked", holdFrame, { once: true });
-    };
-    if (video.readyState >= 1) showSelectedFrame();
-    else video.addEventListener("loadedmetadata", showSelectedFrame, { once: true });
-    video.addEventListener("error", () => setMotionLoading(ui, false), { once: true });
+    holdMotionPicture(ui, video);
+    setMotionLoading(ui, video.readyState < 2);
+    const ready = await seekMotionFrame(ui, video, selected, request);
+    if (!motionRequestCurrent(ui, video, request)) return;
+    if (!ready) {
+      ui.readout.textContent = `${selected.toFixed(1)}s · Try again`;
+      setMotionLoading(ui, false);
+      return;
+    }
+    revealMotionFrame(ui, video);
+    // Start the excerpt only after the last chosen frame has actually appeared.
+    ui.previewTimer = setTimeout(() => playMotionExcerpt(type, ui), 650);
   }
 
-  function playMotionExcerpt(type, ui) {
-    if (guestEditsLocked || !ui.videoUrl) return;
+  async function playMotionExcerpt(type, ui) {
+    if (guestEditsLocked || !ui.videoUrl || document.hidden) return;
+    const box = ui.frame.getBoundingClientRect();
+    if (box.bottom <= 0 || box.top >= window.innerHeight) return;
     const video = ui.frame.querySelector("video.motion-source-preview");
-    if (!video) return;
-
-    window.clearTimeout(ui.stopTimer);
-    window.clearInterval(ui.stopWatcher);
-    ui.playRequest += 1;
-    const playRequest = ui.playRequest;
+    if (!video || video.hidden) return;
+    clearMotionPlayback(ui, video);
+    const request = ++ui.playRequest;
     const chosen = Number(ui.slider.value);
-    const sourceLength = type === "gif" ? 5.5 : 4.0;
-    const start = Math.max(0, Math.min(
-      chosen - (sourceLength / 2),
-      Math.max(0, Number(ui.duration || 0) - sourceLength)
-    ));
-    const end = start + sourceLength;
-
+    const length = type === "gif" ? 5.5 : 4;
+    const start = Math.max(0, Math.min(chosen - length / 2, Math.max(0, ui.duration - length)));
+    const end = Math.min(start + length, ui.duration);
     if (type === "gif") gifStart = start;
-    if (type === "boomerang") boomerangStart = start;
+    else boomerangStart = start;
 
-    const stopExcerpt = () => {
-      if (playRequest !== ui.playRequest) return;
-      video.pause();
-      setMotionLoading(ui, false);
-      window.clearTimeout(ui.stopTimer);
-      window.clearInterval(ui.stopWatcher);
-      try { video.currentTime = chosen; } catch (_) {}
+    holdMotionPicture(ui, video);
+    if (!await seekMotionFrame(ui, video, start, request)) return;
+    const currentBox = ui.frame.getBoundingClientRect();
+    if (document.hidden || currentBox.bottom <= 0 || currentBox.top >= window.innerHeight) return;
+    revealMotionFrame(ui, video);
+    video.dataset.motionPlaying = "1";
+    try { await video.play(); } catch (_) { video.dataset.motionPlaying = "0"; return; }
+    if (!motionRequestCurrent(ui, video, request)) return;
+    const stopExcerpt = async () => {
+      if (!motionRequestCurrent(ui, video, request)) return;
+      clearMotionPlayback(ui, video);
+      holdMotionPicture(ui, video);
+      if (await seekMotionFrame(ui, video, chosen, request)) revealMotionFrame(ui, video);
     };
-    const beginExcerpt = () => {
-      if (playRequest !== ui.playRequest) return;
-      video.addEventListener("playing", () => setMotionLoading(ui, false), { once: true });
-      const promise = video.play();
-      if (promise && typeof promise.catch === "function") {
-        promise.catch(() => setMotionLoading(ui, false));
-      }
-      ui.stopWatcher = window.setInterval(() => {
-        if (video.currentTime >= end || video.currentTime < start - 0.1) {
-          stopExcerpt();
-        }
-      }, 50);
-      ui.stopTimer = window.setTimeout(stopExcerpt, (sourceLength * 1000) + 250);
-    };
-
-    video.pause();
-    try { video.currentTime = start; } catch (_) {}
-    if (Math.abs(video.currentTime - start) < 0.08) beginExcerpt();
-    else video.addEventListener("seeked", beginExcerpt, { once: true });
+    ui.stopWatcher = setInterval(() => {
+      if (video.currentTime >= end || video.ended) stopExcerpt();
+    }, 50);
+    ui.stopTimer = setTimeout(stopExcerpt, Math.max(0, end - start) * 1000 + 500);
   }
 
   function addMotionChoice(type, frameId) {
@@ -1066,7 +1115,6 @@
       track("motion_changed", type === "gif" ? "GIF" : "Boomerang", readout.textContent);
       window.clearTimeout(ui.previewTimer);
       playMotionPreview(type, ui);
-      ui.previewTimer = window.setTimeout(() => playMotionExcerpt(type, ui), 650);
     };
     back.addEventListener("click", () => moveMoment(-0.5));
     fwd.addEventListener("click", () => moveMoment(0.5));

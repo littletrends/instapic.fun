@@ -20,7 +20,11 @@
     if (!v.paused) { v.dataset.auPaused = "1"; try { v.pause(); } catch (_) {} }
   }
   function autoResume(v) {
-    if (v.dataset.auPaused === "1" && !busy && visible.get(v)) {
+    if (v.classList.contains("motion-source-preview") && v.dataset.motionPlaying !== "1") {
+      delete v.dataset.auPaused;
+      return;
+    }
+    if (v.dataset.auPaused === "1" && !busy && !document.hidden && visible.get(v)) {
       delete v.dataset.auPaused;
       var p = v.play(); if (p && p.catch) p.catch(function () {});
     }
